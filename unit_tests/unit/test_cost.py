@@ -257,6 +257,28 @@ def test_spot_run_is_priced_at_spot_and_carries_an_on_demand_ceiling(monkeypatch
     assert spot.on_demand_total == pytest.approx(on_demand.total)
 
 
+@pytest.mark.parametrize(
+    ("instance_provision", "instance_provision_loader", "db_spot", "loader_spot"),
+    [
+        pytest.param("spot_fleet", "on_demand", True, False, id="on-demand-loaders-on-a-spot-run"),
+        pytest.param("on_demand", "spot", False, True, id="spot-loaders-on-an-on-demand-run"),
+        pytest.param("spot", None, True, True, id="unset-follows-instance-provision"),
+    ],
+)
+def test_loaders_are_priced_by_instance_provision_loader(
+    monkeypatch, instance_provision, instance_provision_loader, db_spot, loader_spot
+):
+    monkeypatch.setattr(
+        "sdcm.utils.cloud_catalog.cost.resolve_spot_rates",
+        lambda backend, region, types: {t: InstanceRate(price_per_hour=0.25, is_spot=True) for t in types},
+    )
+    est = estimate_run_cost(
+        _aws_params(instance_provision=instance_provision, instance_provision_loader=instance_provision_loader)
+    )
+    rates = {r.role: r.rate.is_spot for r in est.roles}
+    assert (rates["db"], rates["loader"]) == (db_spot, loader_spot)
+
+
 def test_backend_without_pricing_yields_an_unknown_total():
     est = estimate_run_cost(_config(cluster_backend="docker", test_duration=60))
     assert est.total is None
