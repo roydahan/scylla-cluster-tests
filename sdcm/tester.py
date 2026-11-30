@@ -26,7 +26,9 @@ import time
 import traceback
 import unittest
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import cache, partial, wraps
 from pathlib import Path
@@ -445,6 +447,26 @@ def critical_failure_handler(signum, frame):
 
 
 signal.signal(signal.SIGUSR2, critical_failure_handler)
+
+
+@contextmanager
+def cluster_setup_thread_pool(max_workers: int) -> Iterator[ThreadPoolExecutor]:
+    """SetUp's thread pool for creating the clusters, which stops cluster setup when the block fails.
+
+    On a failure it sets TestConfig.STOP_CLUSTER_SETUP, so threads waiting in wait_for_init stop within about 5 s, and
+    cancels the tasks that haven't started. On CriticalTestFailure it doesn't wait for the running threads at all:
+    a plain `with ThreadPoolExecutor()` block waits for them, which kept a test killed during setUp running until
+    its cluster finished starting, up to an hour (SCT-1734). On any other failure it waits, so tearDown never runs
+    while a setup thread still works on the nodes.
+    """
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        yield executor
+    except BaseException as exc:
+        TestConfig.STOP_CLUSTER_SETUP.set()
+        executor.shutdown(wait=not isinstance(exc, CriticalTestFailure), cancel_futures=True)
+        raise
+    executor.shutdown(wait=True)
 
 
 class SchemaVersion(NamedTuple):
@@ -1093,6 +1115,7 @@ class ClusterTester(unittest.TestCase):
 
     def kill_test(self, backtrace_with_reason):
         test_pid = os.getpid()
+        self.test_config.STOP_CLUSTER_SETUP.set()
         # SCT-1734: logged to time each step from the CRITICAL event to the main thread stopping the test.
         TEST_LOG.warning(
             "Killing the test from thread %s: recording the failure, then sending SIGUSR2 to pid %s",
@@ -1308,6 +1331,7 @@ class ClusterTester(unittest.TestCase):
         self.status = "RUNNING"
         self.start_time = time.time()
         self.teardown_started = False
+        self.test_config.STOP_CLUSTER_SETUP.clear()
         self._init_params()
         if is_minicloud_active(self.params):
             # before init_argus_run(), so the config stored in Argus holds the numbers
@@ -1501,7 +1525,7 @@ class ClusterTester(unittest.TestCase):
                 self.db_cluster.validate_seeds_on_all_nodes()
                 validate_raft_on_nodes(nodes=self.db_cluster.nodes)
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with cluster_setup_thread_pool(max_workers=4) as executor:
             futures = [
                 executor.submit(_create_db_clusters),
                 executor.submit(_create_loaders),
