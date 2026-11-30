@@ -59,6 +59,7 @@ from google.cloud.exceptions import GoogleCloudError
 from invoke.exceptions import Failure, UnexpectedExit
 from invoke.runners import Result
 from paramiko import SSHException
+from pydantic import BaseModel
 from tenacity import RetryError
 
 from argus.client.sct.types import LogLink
@@ -137,8 +138,6 @@ from sdcm.remote.agent_cmd_runner import AgentCmdRunner
 from sdcm.remote.libssh2_client import UnexpectedExit as Libssh2_UnexpectedExit
 from sdcm.remote.remote_file import dict_to_yaml_file, remote_file, yaml_file_to_dict
 from sdcm.remote.remote_long_running import run_long_running_cmd
-from sdcm.sct_config import SCTConfiguration
-from sdcm.sct_config.config import backend_to_cloud
 from sdcm.sct_events import Severity
 from sdcm.sct_events.base import LogEvent, add_severity_limit_rules, max_severity
 from sdcm.sct_events.continuous_event import ContinuousEventsRegistry
@@ -172,6 +171,7 @@ from sdcm.utils.aws_kms import AwsKms
 from sdcm.utils.azure_utils import AzureService
 from sdcm.utils.benchmarks import ScyllaClusterBenchmarkManager
 from sdcm.utils.ci_tools import get_test_name
+from sdcm.utils.cloud_backends import backend_to_cloud
 from sdcm.utils.cloud_catalog.cost import InstanceRate, get_hourly_rate
 from sdcm.utils.common import (
     PageFetcher,
@@ -932,7 +932,7 @@ class BaseNode(AutoSshContainerMixin):
     def _reconfigure_agent(self, ssh_remoter):
         """Reconfigure SCT agent with current API key and optionally enable TLS"""
         agent_config = self.parent_cluster.params.get("agent")
-        agent_enabled = agent_config.get("enabled", False) and self.parent_cluster.node_type in (
+        agent_enabled = agent_config.enabled and self.parent_cluster.node_type in (
             "scylla-db",
             "loader",
             "monitor",
@@ -945,15 +945,15 @@ class BaseNode(AutoSshContainerMixin):
         if ssh_remoter.run("systemctl is-active sct-agent.service", ignore_status=True, verbose=False).exited != 0:
             return
 
-        agent_tls = agent_config.get("tls")
+        agent_tls = agent_config.tls
         tls_cert_file, tls_key_file = self._setup_agent_tls_certs(ssh_remoter) if agent_tls else ("", "")
 
         self.log.info("Reconfiguring SCT agent on node %s (tls=%s)", self.name, agent_tls)
         script = reconfigure_agent_script(
             api_keys=[agent_api_key],
-            port=agent_config.get("port"),
-            max_concurrent_jobs=agent_config.get("max_concurrent_jobs"),
-            log_level=agent_config.get("log_level"),
+            port=agent_config.port,
+            max_concurrent_jobs=agent_config.max_concurrent_jobs,
+            log_level=agent_config.log_level,
             tls=agent_tls,
             tls_cert_file=tls_cert_file,
             tls_key_file=tls_key_file,
@@ -966,7 +966,7 @@ class BaseNode(AutoSshContainerMixin):
         # the previous one has to go.
         self.invalidate_network_configuration_cache()
         agent_config = self.parent_cluster.params.get("agent")
-        agent_enabled = agent_config.get("enabled", False) and self.parent_cluster.node_type in (
+        agent_enabled = agent_config.enabled and self.parent_cluster.node_type in (
             "scylla-db",
             "loader",
             "monitor",
@@ -979,12 +979,12 @@ class BaseNode(AutoSshContainerMixin):
                 if self.ip_ssh_connections == "public"
                 else self.private_ip_address
             )
-            agent_tls = agent_config.get("tls")
+            agent_tls = agent_config.tls
 
             self.remoter = AgentCmdRunner(
                 hostname=agent_hostname,
                 api_key=agent_api_key,
-                port=agent_config.get("port"),
+                port=agent_config.port,
                 user=ssh_login_info.get("user", "root") if ssh_login_info else "root",
                 tls=agent_tls,
                 ca_cert=str(CA_CERT_FILE) if agent_tls else None,
@@ -992,7 +992,7 @@ class BaseNode(AutoSshContainerMixin):
             self.log.info(
                 "Using SCT agent for command execution at %s:%s (tls=%s)",
                 agent_hostname,
-                agent_config.get("port"),
+                agent_config.port,
                 agent_tls,
             )
         else:
@@ -1897,10 +1897,10 @@ class BaseNode(AutoSshContainerMixin):
                 severity=Severity.ERROR,
             ).publish()
         # We want to figure out all places where "params" attribute has type that not consistent
-        elif not isinstance(self.parent_cluster.params, SCTConfiguration):
+        elif not isinstance(self.parent_cluster.params, BaseModel):
             TestFrameworkEvent(
                 source=self.__class__.__name__,
-                message=f"The 'params' attribute expected to by 'SCTConfiguration`, "
+                message=f"The 'params' attribute expected to be a config model (`SCTConfiguration`), "
                 f"but actually it is a `{type(self.parent_cluster.params)}`",
                 trace=sys._getframe().f_back,
                 severity=Severity.ERROR,
@@ -5316,7 +5316,7 @@ class BaseCluster:
             syslog_host_port=self.test_config.get_logging_service_host_port(),
             test_config=self.test_config,
             install_docker=self.node_type == "loader",
-            install_agent=(agent_config.get("enabled") and self.node_type in supported_node_types),
+            install_agent=(agent_config.enabled and self.node_type in supported_node_types),
         )
         return user_data_builder.to_string()
 
@@ -6312,6 +6312,8 @@ class BaseScyllaCluster:
         self.nemesis = []
         self.nemesis_threads = []
         self.nemesis_count = 0
+        self.kms_key_rotation_stop_event = threading.Event()
+        self.kms_key_rotation_threads = []
         self.test_config = TestConfig()
         self._node_cycle = None
         self.vector_store_cluster = None
@@ -6964,8 +6966,7 @@ class BaseScyllaCluster:
 
         @raise_event_on_failure
         def _rotate_kms_key(kms_key_alias_name, kms_key_rotation_interval, db_cluster):
-            while True:
-                time.sleep(kms_key_rotation_interval * 60)
+            while not self.kms_key_rotation_stop_event.wait(kms_key_rotation_interval * 60):
                 try:
                     aws_kms.rotate_kms_key(kms_key_alias_name=kms_key_alias_name)
                 except Exception:  # noqa: BLE001
@@ -6973,6 +6974,9 @@ class BaseScyllaCluster:
                         message=f"Failed to rotate AWS KMS key for the '{kms_key_alias_name}' alias",
                         traceback=traceback.format_exc(),
                     ).publish()
+                # Teardown may have asked to stop during the rotation: don't start a check of the nodes then
+                if self.kms_key_rotation_stop_event.is_set():
+                    break
                 try:
                     ready_nodes = [node for node in db_cluster.data_nodes if node.remoter and node.db_up()]
                     if not ready_nodes:
@@ -6985,7 +6989,10 @@ class BaseScyllaCluster:
                         self.log.debug("Target node for 'rotate_kms_key' is %s", target_node.name)
 
                         chosen_ks_cf = db_cluster.get_ks_cf_with_most_sstables(db_node=target_node)
-                        SstableUtils(db_node=target_node, ks_cf=chosen_ks_cf).check_that_sstables_are_encrypted()
+                        # One SSH call per sstable makes a check run for minutes: teardown stops it between sstables
+                        SstableUtils(db_node=target_node, ks_cf=chosen_ks_cf).check_that_sstables_are_encrypted(
+                            stop_event=self.kms_key_rotation_stop_event
+                        )
                 except SstablesNotFound as exc:
                     self.log.warning(f"Couldn't check the fact of encryption (KMS) for sstables: {exc}")
                 except IndexError:
@@ -7012,6 +7019,7 @@ class BaseScyllaCluster:
             daemon=True,
         )
         kms_key_rotation_thread.start()
+        self.kms_key_rotation_threads.append(kms_key_rotation_thread)
         return None
 
     def start_azure_kms_key_rotation_thread(self) -> None:
@@ -7028,15 +7036,16 @@ class BaseScyllaCluster:
             vault_uri = AzureKmsProvider.get_vault_uri(region, azure_service)
             key_name = AzureKmsProvider.get_key_name_for_test(test_id)
 
-            while True:
-                time.sleep(self.params.get("kms_key_rotation_interval") * 60)
+            while not self.kms_key_rotation_stop_event.wait(self.params.get("kms_key_rotation_interval") * 60):
                 try:
                     rotated_key_id = azure_service.rotate_vault_key(vault_uri, key_name)
                     self.log.info(f"Azure KMS key rotated for test {test_id}: {rotated_key_id}")
                 except AzureResourceNotFoundError as e:
                     self.log.error(f"Azure KMS key not found for rotation: {e}")
 
-        threading.Thread(target=_rotate, daemon=True, name="AzureKmsRotationThread").start()
+        rotation_thread = threading.Thread(target=_rotate, daemon=True, name="AzureKmsRotationThread")
+        rotation_thread.start()
+        self.kms_key_rotation_threads.append(rotation_thread)
         self.log.info("Started Azure KMS rotation thread for test: %s", test_id)
         return None
 
@@ -7056,17 +7065,30 @@ class BaseScyllaCluster:
             location = gcp_kms_config["keyring_location"]
             key_name = GcpKmsProvider.get_key_name_for_test(test_id)
             gcp_kms = GcpKms(project_id, location, key_name)
-            while True:
-                time.sleep(self.params.get("kms_key_rotation_interval") * 60)
+            while not self.kms_key_rotation_stop_event.wait(self.params.get("kms_key_rotation_interval") * 60):
                 try:
                     gcp_kms.rotate_key()
                     self.log.info("GCP KMS key rotated")
                 except GoogleCloudError:
                     self.log.error("Failed to rotate GCP KMS key")
 
-        threading.Thread(target=_rotate, daemon=True, name="GcpKmsRotationThread").start()
+        rotation_thread = threading.Thread(target=_rotate, daemon=True, name="GcpKmsRotationThread")
+        rotation_thread.start()
+        self.kms_key_rotation_threads.append(rotation_thread)
         self.log.info("Started GCP KMS rotation thread for test: %s", test_id)
         return None
+
+    def stop_kms_key_rotation_threads(self, timeout: float = 120) -> None:
+        """End the KMS key rotation loops of all backends.
+
+        Teardown calls it, so the keys stop rotating and the nodes stop being checked while the logs are
+        collected and the cluster is destroyed or kept.
+        """
+        self.kms_key_rotation_stop_event.set()
+        for rotation_thread in self.kms_key_rotation_threads:
+            rotation_thread.join(timeout)
+            if rotation_thread.is_alive():
+                self.log.warning("%s is still running %ss after the stop request", rotation_thread.name, timeout)
 
     def scylla_configure_non_root_installation(self, node, devname):
         node.stop_scylla_server(verify_down=False)
@@ -7100,7 +7122,6 @@ class BaseScyllaCluster:
                     content,
                 )
             remote_path = f"/etc/scylla.d/{config_file.name}"
-            node.remoter.sudo(f"sh -c 'test -e {remote_path} || install -m 0644 /dev/null {remote_path}'")
             with remote_file(remoter=node.remoter, remote_path=remote_path, sudo=True) as fobj:
                 fobj.truncate(0)  # first clear the file
                 fobj.write(content)
