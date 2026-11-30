@@ -11,14 +11,25 @@
 #
 # Copyright (c) 2026 ScyllaDB
 
-"""`instance_provision_loader` provisions the AWS loaders apart from the rest of the run."""
+"""`instance_provision_loader` and `instance_provision_monitor` provision the AWS loaders and monitor
+apart from the rest of the run.
+"""
 
 import pytest
 
 from sdcm.cluster_aws import LoaderSetAWS, MonitorSetAWS, ScyllaAWSCluster
 from sdcm.sct_provision.aws.cluster import DBCluster, LoaderCluster, MonitoringCluster
 
+UPFRONT_CLUSTERS = {"loader": LoaderCluster, "monitor": MonitoringCluster}
+TEST_CREATED_CLUSTERS = {"loader": LoaderSetAWS, "monitor": MonitorSetAWS}
+ROLES = list(UPFRONT_CLUSTERS)
 
+
+def _other_role(role: str) -> str:
+    return next(other for other in ROLES if other != role)
+
+
+@pytest.mark.parametrize("role", ROLES)
 @pytest.mark.parametrize(
     "role_provision, expected",
     [
@@ -28,17 +39,27 @@ from sdcm.sct_provision.aws.cluster import DBCluster, LoaderCluster, MonitoringC
         pytest.param(None, "spot", id="unset-follows-instance_provision"),
     ],
 )
-def test_upfront_loaders_use_instance_provision_loader(role_provision, expected):
-    params = {"instance_provision": "spot_fleet", "instance_provision_loader": role_provision}
-    assert LoaderCluster.model_construct(params=params)._instance_provision == expected
+def test_upfront_nodes_use_their_role_instance_provision(role, role_provision, expected):
+    params = {"instance_provision": "spot_fleet", f"instance_provision_{role}": role_provision}
+    assert UPFRONT_CLUSTERS[role].model_construct(params=params)._instance_provision == expected
 
 
-@pytest.mark.parametrize("cluster_class", [DBCluster, MonitoringCluster])
-def test_upfront_db_nodes_and_monitor_ignore_instance_provision_loader(cluster_class):
-    params = {"instance_provision": "on_demand", "instance_provision_loader": "spot"}
-    assert cluster_class.model_construct(params=params)._instance_provision == "on_demand"
+@pytest.mark.parametrize("role", ROLES)
+def test_upfront_nodes_ignore_the_other_roles_instance_provision(role):
+    params = {"instance_provision": "on_demand", f"instance_provision_{_other_role(role)}": "spot"}
+    assert UPFRONT_CLUSTERS[role].model_construct(params=params)._instance_provision == "on_demand"
 
 
+def test_upfront_db_nodes_ignore_the_role_instance_provisions():
+    params = {
+        "instance_provision": "on_demand",
+        "instance_provision_loader": "spot",
+        "instance_provision_monitor": "spot",
+    }
+    assert DBCluster.model_construct(params=params)._instance_provision == "on_demand"
+
+
+@pytest.mark.parametrize("role", ROLES)
 @pytest.mark.parametrize(
     "role_provision, expected",
     [
@@ -46,12 +67,21 @@ def test_upfront_db_nodes_and_monitor_ignore_instance_provision_loader(cluster_c
         pytest.param(None, "spot_fleet", id="unset-follows-instance_provision"),
     ],
 )
-def test_loaders_created_by_the_test_use_instance_provision_loader(role_provision, expected):
-    params = {"instance_provision": "spot_fleet", "instance_provision_loader": role_provision}
-    assert object.__new__(LoaderSetAWS)._initial_instance_provision(params) == expected
+def test_nodes_created_by_the_test_use_their_role_instance_provision(role, role_provision, expected):
+    params = {"instance_provision": "spot_fleet", f"instance_provision_{role}": role_provision}
+    assert object.__new__(TEST_CREATED_CLUSTERS[role])._initial_instance_provision(params) == expected
 
 
-@pytest.mark.parametrize("cluster_class", [ScyllaAWSCluster, MonitorSetAWS])
-def test_db_nodes_and_monitor_created_by_the_test_ignore_instance_provision_loader(cluster_class):
-    params = {"instance_provision": "spot_fleet", "instance_provision_loader": "on_demand"}
-    assert object.__new__(cluster_class)._initial_instance_provision(params) == "spot_fleet"
+@pytest.mark.parametrize("role", ROLES)
+def test_nodes_created_by_the_test_ignore_the_other_roles_instance_provision(role):
+    params = {"instance_provision": "spot_fleet", f"instance_provision_{_other_role(role)}": "on_demand"}
+    assert object.__new__(TEST_CREATED_CLUSTERS[role])._initial_instance_provision(params) == "spot_fleet"
+
+
+def test_db_nodes_created_by_the_test_ignore_the_role_instance_provisions():
+    params = {
+        "instance_provision": "spot_fleet",
+        "instance_provision_loader": "on_demand",
+        "instance_provision_monitor": "on_demand",
+    }
+    assert object.__new__(ScyllaAWSCluster)._initial_instance_provision(params) == "spot_fleet"

@@ -431,6 +431,7 @@ class MonitoringCluster(ClusterBase):
     _NODE_NUM_PARAM_NAME = "n_monitor_nodes"
     _INSTANCE_PARAMS_BUILDER = MonitorInstanceParamsBuilder
     _USER_PARAM = "ami_monitor_user"
+    _INSTANCE_PROVISION_PARAM_NAME = "instance_provision_monitor"
     # disable placement group for monitor nodes, because it doesn't need low-latency network performance
     _USE_PLACEMENT_GROUP = False
 

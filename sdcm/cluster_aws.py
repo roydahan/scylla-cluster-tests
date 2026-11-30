@@ -1523,6 +1523,9 @@ class MonitorSetAWS(cluster.BaseMonitorSet, AWSCluster):
             add_nodes=add_nodes,
         )
 
+    def _initial_instance_provision(self, params) -> str:
+        return params.get("instance_provision_monitor") or super()._initial_instance_provision(params)
+
 
 class VectorStoreAWSNode(VectorStoreNodeMixin, AWSNode):
     """AWS EC2 node running Vector Store service"""

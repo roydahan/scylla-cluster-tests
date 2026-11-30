@@ -200,7 +200,10 @@ _ROLE_PARAMS: dict[str, dict[str, tuple[str, str]]] = {
 
 #: The options that override `instance_provision` for one role's nodes. AWS only: the other clouds
 #: provision every node type with one pricing model.
-_AWS_ROLE_INSTANCE_PROVISION_PARAMS: dict[str, str] = {"loader": "instance_provision_loader"}
+_AWS_ROLE_INSTANCE_PROVISION_PARAMS: dict[str, str] = {
+    "loader": "instance_provision_loader",
+    "monitor": "instance_provision_monitor",
+}
 
 #: Roles that Scylla Cloud runs for an xcloud backend. It never runs them on spot (`CloudNode.is_spot`
 #: is always False), so `instance_provision` - which xcloud inherits from the provider's defaults,
