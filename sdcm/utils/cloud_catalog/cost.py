@@ -437,7 +437,9 @@ def estimate_run_cost(config: "SCTConfiguration", duration_minutes: float | None
     return RunCostEstimate(
         total=sum(priced) if priced else None,
         duration_hours=duration_hours,
-        is_spot=is_spot,
+        # A role on spot through its own option (instance_provision_loader/_monitor) can fall back
+        # to on-demand too, also on an otherwise on-demand run.
+        is_spot=is_spot or any(r.rate.is_spot for r in roles),
         roles=tuple(roles),
         partial=any(not r.known for r in roles) or not roles,
         on_demand_total=sum(known_ceilings) if known_ceilings else None,

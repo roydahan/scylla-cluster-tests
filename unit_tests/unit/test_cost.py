@@ -622,6 +622,22 @@ def test_an_on_demand_run_never_claims_it_may_fall_back():
     assert estimate_run_cost(_aws_params(instance_provision="on_demand")).may_fall_back is False
 
 
+@pytest.mark.parametrize("role", ["loader", "monitor"])
+def test_an_on_demand_run_with_a_spot_role_may_fall_back(monkeypatch, role):
+    monkeypatch.setattr(
+        "sdcm.utils.cloud_catalog.cost.resolve_spot_rates",
+        lambda backend, region, types: {t: InstanceRate(price_per_hour=0.25, is_spot=True) for t in types},
+    )
+    estimate = estimate_run_cost(
+        _aws_params(
+            instance_provision="on_demand",
+            instance_provision_fallback_on_demand=True,
+            **{f"instance_provision_{role}": "spot"},
+        )
+    )
+    assert (estimate.is_spot, estimate.may_fall_back) == (True, True)
+
+
 def test_fallback_flag_is_carried_into_the_json(monkeypatch):
     assert _spot_estimate(monkeypatch, fallback=True).as_dict()["fallback_to_on_demand"] is True
 
