@@ -668,6 +668,16 @@ def _launch_ec2_fleet_batch(
             # already rolled back, so the error handler below must not touch them again
             fleet_id, instance_ids = None, []
             if not retry:
+                if is_ec2_fleet_retryable(errors):
+                    # The caller can't tell this from a lack of capacity: both end the AZ. Say which one it was.
+                    LOGGER.warning(
+                        "EC2 Fleet batch of %d in %s gave up after %d attempts that each hit transient errors (%s). "
+                        "The AZ is now treated as out of capacity, though it may have had capacity.",
+                        count,
+                        region_name,
+                        EC2_FLEET_MAX_ATTEMPTS,
+                        ", ".join(sorted({error.get("ErrorCode", "") for error in errors})),
+                    )
                 return []
             time.sleep(EC2_FLEET_RETRY_BACKOFF * attempt)
         return []

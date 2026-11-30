@@ -206,7 +206,7 @@ def test_transient_fleet_errors_are_retried(provision_parameters, fleet_mocks):
     fleet_mocks["delete_template"].assert_called_once()
 
 
-def test_transient_fleet_error_retries_are_bounded(provision_parameters, fleet_mocks):
+def test_transient_fleet_error_retries_are_bounded(provision_parameters, fleet_mocks, caplog):
     fleet_mocks["create_fleet"].return_value = ("fleet-1", [], [{"ErrorCode": "RequestLimitExceeded"}])
     provisioner = AWSInstanceProvisioner()
 
@@ -223,6 +223,28 @@ def test_transient_fleet_error_retries_are_bounded(provision_parameters, fleet_m
     # no wait after the last attempt, the caller's fallback takes over right away
     assert fleet_mocks["sleep"].call_count == EC2_FLEET_MAX_ATTEMPTS - 1
     fleet_mocks["delete_template"].assert_called_once()
+    # a run must show that the AZ ended on throttling, not on a lack of capacity
+    assert any(
+        f"gave up after {EC2_FLEET_MAX_ATTEMPTS} attempts that each hit transient errors (RequestLimitExceeded)"
+        in message
+        for message in caplog.messages
+    )
+
+
+def test_fleet_batch_without_capacity_is_not_reported_as_throttled(provision_parameters, fleet_mocks, caplog):
+    fleet_mocks["create_fleet"].return_value = ("fleet-1", [], [{"ErrorCode": "InsufficientInstanceCapacity"}])
+    provisioner = AWSInstanceProvisioner()
+
+    instances = provisioner._execute_ec2_fleet_instance_request(
+        provision_parameters=provision_parameters,
+        instance_parameters=[make_instance_parameters("i7i.large")],
+        count=2,
+        tags=[{"NodeIndex": "1"}, {"NodeIndex": "2"}],
+    )
+
+    assert instances == []
+    assert fleet_mocks["create_fleet"].call_count == 1
+    assert not any("transient errors" in message for message in caplog.messages)
 
 
 def test_launch_template_is_deleted_when_fleet_request_raises(provision_parameters, fleet_mocks):
