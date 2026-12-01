@@ -6159,6 +6159,13 @@ def wait_for_init_wrap(method):
         setup_kwargs = {
             k: v for k, v in kwargs.items() if k not in ["node_list", "check_node_health", "wait_for_db_logs"]
         }
+        # The DB nodes start Scylla together and join one at a time, so a large cluster needs a longer wait
+        # than the per-node default: take it from `db_node_startup_timeout` unless the caller passed one.
+        startup_kwargs = (
+            setup_kwargs | {"timeout": cl_inst.params.get("db_node_startup_timeout")}
+            if timeout is None and isinstance(cl_inst, BaseScyllaCluster)
+            else setup_kwargs
+        )
 
         setup_queue, setup_results = queue.Queue(), []
         startup_queue, startup_results = queue.Queue(), []
@@ -6184,7 +6191,7 @@ def wait_for_init_wrap(method):
         def node_startup(_node: BaseNode, task_queue: queue.Queue):
             exception_details = None
             try:
-                cl_inst.node_startup(_node, **setup_kwargs)
+                cl_inst.node_startup(_node, **startup_kwargs)
             except Exception as ex:  # noqa: BLE001
                 exception_details = (str(ex), traceback.format_exc())
             task_queue.put((_node, exception_details))
@@ -8162,6 +8169,11 @@ class BaseMonitorSet:
         with open(json_file, "w", encoding="utf-8") as file:
             json.dump(json.loads(json_data), file, indent=2)
 
+    @property
+    def manager_on_monitor_node(self) -> bool:
+        # xcloud clusters come with their own Manager node
+        return self.params.get("use_mgmt") and self.params.get("cluster_backend") != "xcloud"
+
     def node_setup(self, node, **kwargs):
         node.log.info("TestConfig in BaseMonitorSet")
         node.wait_ssh_up()
@@ -8202,7 +8214,7 @@ class BaseMonitorSet:
         # since monitoring node is started last (after db nodes and loader) we can't actually set the timeout
         # for starting the alert manager thread (since it depends on DB cluster size and num of loaders)
         node.start_alert_manager_thread()  # remove when start task threads will be started after node setup
-        if self.params.get("use_mgmt"):
+        if self.manager_on_monitor_node:
             self.install_scylla_manager(node)
 
     def node_startup(self, node, **kwargs):
@@ -8693,10 +8705,8 @@ class BaseMonitorSet:
     def _create_manager_prometheus_yaml(self, node):
         manager_prometheus_port = self.params.get("manager_prometheus_port")
         # Manager server prometheus:
-        manager_prometheus_target_list = [f"127.0.0.1:{manager_prometheus_port}"]
-        full_yaml_string = "- targets:\n"
-        for prometheus_target in manager_prometheus_target_list:
-            full_yaml_string += f"  - {prometheus_target}\n"
+        targets = [f"127.0.0.1:{manager_prometheus_port}"] if self.manager_on_monitor_node else []
+        full_yaml_string = f"- targets: {json.dumps(targets)}\n"
 
         node.remoter.run(
             f"echo '{full_yaml_string!s}' > {self.monitor_install_path}/prometheus/scylla_manager_servers.yml"
