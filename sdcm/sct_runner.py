@@ -2338,13 +2338,13 @@ def clean_sct_runners(
 
 
 class AwsFipsSctRunner(AwsSctRunner):
-    VERSION = f"{SctRunner.VERSION}-v2-fips"
-    BASE_IMAGE = "resolve:ssm:/aws/service/marketplace/prod-k6fgbnayirmrc/latest"
-    SOURCE_IMAGE_REGION = "us-east-1"  # FIPS marketplace AMI is only available in us-east-1
+    VERSION = f"{SctRunner.VERSION}-v3-fips"
+    BASE_IMAGE = "resolve:ssm:/aws/service/marketplace/prod-y5kejmnu3wodg/latest"  # Ubuntu Pro FIPS 22.04 LTS amd64
+    SOURCE_IMAGE_REGION = "us-east-1"  # where the source FIPS Runner image is created, the FIPS builders run here
 
     def _prereqs_apt_install_cmd(self) -> str:
-        # The certified `fips` channel stays on kernel 5.4.0-1021, which has CVE-2026-98432.
-        # `fips-updates` carries the fixed FIPS kernel (5.4.0-1169.180+fips1 and later) (SCT-1616)
+        # The certified `fips` channel has CVE-2026-98432; `fips-updates` carries the fixed FIPS kernel (SCT-1616).
+        # The 22.04 listing already ships `fips-updates`; enabling it again keeps the runner on it either way.
         lines = [
             "pro enable fips-updates --assume-yes",
             "apt-get -qq -o Acquire::http::Timeout=60 -o Acquire::Retries=3 update",
